@@ -1,0 +1,175 @@
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Paths
+const DATA_PATH = path.join(__dirname, 'data', 'data.json');
+const ADMIN_PATH = path.join(__dirname, 'data', 'admin.json');
+const UPLOADS_DIR = path.join(__dirname, 'public', 'images', 'uploads');
+
+// Create uploads dir if not exists
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Multer config
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const unique = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    cb(null, unique + path.extname(file.originalname));
+  }
+});
+const upload = multer({ storage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Helpers
+const readData = () => JSON.parse(fs.readFileSync(DATA_PATH, 'utf8'));
+const writeData = (data) => fs.writeFileSync(DATA_PATH, JSON.stringify(data, null, 2));
+const readAdmin = () => JSON.parse(fs.readFileSync(ADMIN_PATH, 'utf8'));
+const writeAdmin = (data) => fs.writeFileSync(ADMIN_PATH, JSON.stringify(data, null, 2));
+
+// Auth middleware
+const authMiddleware = (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'No token provided' });
+  const admin = readAdmin();
+  try {
+    jwt.verify(token, admin.secret);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid token' });
+  }
+};
+
+// ─── PUBLIC API ───────────────────────────────────────────────────────────────
+
+// GET all public data
+app.get('/api/data', (req, res) => {
+  res.json(readData());
+});
+
+// ─── ADMIN AUTH ───────────────────────────────────────────────────────────────
+
+// POST /api/admin/login
+app.post('/api/admin/login', async (req, res) => {
+  const { username, password } = req.body;
+  const admin = readAdmin();
+  if (username !== admin.username) return res.status(401).json({ error: 'Invalid credentials' });
+  const valid = await bcrypt.compare(password, admin.passwordHash);
+  if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
+  const token = jwt.sign({ username }, admin.secret, { expiresIn: '24h' });
+  res.json({ token });
+});
+
+// POST /api/admin/change-password
+app.post('/api/admin/change-password', authMiddleware, async (req, res) => {
+  const { newPassword } = req.body;
+  if (!newPassword || newPassword.length < 6) return res.status(400).json({ error: 'Password too short' });
+  const admin = readAdmin();
+  admin.passwordHash = await bcrypt.hash(newPassword, 10);
+  writeAdmin(admin);
+  res.json({ success: true });
+});
+
+// ─── ADMIN UPDATE ─────────────────────────────────────────────────────────────
+
+// POST /api/admin/update - generic full data update
+app.post('/api/admin/update', authMiddleware, (req, res) => {
+  try {
+    writeData(req.body);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /api/admin/update/server
+app.post('/api/admin/update/server', authMiddleware, (req, res) => {
+  const data = readData();
+  data.server = { ...data.server, ...req.body };
+  writeData(data);
+  res.json({ success: true, server: data.server });
+});
+
+// POST /api/admin/update/donate
+app.post('/api/admin/update/donate', authMiddleware, (req, res) => {
+  const data = readData();
+  data.donate = req.body;
+  writeData(data);
+  res.json({ success: true });
+});
+
+// POST /api/admin/update/rules
+app.post('/api/admin/update/rules', authMiddleware, (req, res) => {
+  const data = readData();
+  data.rules = req.body.rules;
+  writeData(data);
+  res.json({ success: true });
+});
+
+// POST /api/admin/crafts/add
+app.post('/api/admin/crafts/add', authMiddleware, upload.single('image'), (req, res) => {
+  const data = readData();
+  const newId = Math.max(0, ...data.crafts.map(c => c.id)) + 1;
+  const craft = {
+    id: newId,
+    name: req.body.name,
+    description: req.body.description,
+    recipe: req.body.recipe || '',
+    image: req.file ? '/images/uploads/' + req.file.filename : '/images/default-craft.png'
+  };
+  data.crafts.push(craft);
+  writeData(data);
+  res.json({ success: true, craft });
+});
+
+// PUT /api/admin/crafts/:id
+app.put('/api/admin/crafts/:id', authMiddleware, upload.single('image'), (req, res) => {
+  const data = readData();
+  const idx = data.crafts.findIndex(c => c.id === parseInt(req.params.id));
+  if (idx === -1) return res.status(404).json({ error: 'Craft not found' });
+  data.crafts[idx] = {
+    ...data.crafts[idx],
+    name: req.body.name || data.crafts[idx].name,
+    description: req.body.description || data.crafts[idx].description,
+    recipe: req.body.recipe || data.crafts[idx].recipe,
+    image: req.file ? '/images/uploads/' + req.file.filename : data.crafts[idx].image
+  };
+  writeData(data);
+  res.json({ success: true, craft: data.crafts[idx] });
+});
+
+// DELETE /api/admin/crafts/:id
+app.delete('/api/admin/crafts/:id', authMiddleware, (req, res) => {
+  const data = readData();
+  data.crafts = data.crafts.filter(c => c.id !== parseInt(req.params.id));
+  writeData(data);
+  res.json({ success: true });
+});
+
+// ─── PAGES ────────────────────────────────────────────────────────────────────
+
+app.get('/admin', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+});
+
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.listen(PORT, () => {
+  console.log(`\n🟢 VANILLAPIPL SMP server running at http://localhost:${PORT}`);
+  console.log(`🔐 Admin panel: http://localhost:${PORT}/admin`);
+  console.log(`   Default login: admin / admin123\n`);
+});

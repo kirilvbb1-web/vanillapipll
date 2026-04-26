@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+/**
+ * Run this ONCE after npm install to set the admin password.
+ * Usage: node setup.js [password]
+ * Default password: admin123
+ */
+const bcrypt = require('bcryptjs');
+const fs = require('fs');
+const path = require('path');
+
+const password = process.argv[2] || 'admin123';
+const adminPath = path.join(__dirname, 'data', 'admin.json');
+
+const admin = JSON.parse(fs.readFileSync(adminPath, 'utf8'));
+admin.passwordHash = bcrypt.hashSync(password, 10);
+fs.writeFileSync(adminPath, JSON.stringify(admin, null, 2));
+
+console.log(`✅ Password set to: "${password}"`);
+console.log(`🔐 Hash: ${admin.passwordHash}`);
+console.log(`\n🚀 Now run: npm start`);
